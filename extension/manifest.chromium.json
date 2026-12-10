@@ -37,6 +37,7 @@
     {
       "resources": [
         "bridge_overlay.js",
+        "gemini_dom_adapter.js",
         "consent_detector.js",
         "i18n.js",
         "locales/en.js",
