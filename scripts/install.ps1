@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string[]]$ChromeId = @(), [switch]$Web, [switch]$Desktop, [switch]$Shortcut, [string]$PythonExe = '')
+param([string[]]$ChromeId = @(), [switch]$Web, [switch]$Desktop, [switch]$Shortcut, [switch]$Autostart, [string]$Origin = '', [string]$TunnelToken = '', [string]$PythonExe = '')
 $ErrorActionPreference = 'Stop'
 function Run([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
@@ -81,6 +81,14 @@ if ($Desktop -and $Shortcut) {
     $sc.Description = 'Gemini Bridge 独立桌面审批伴侣（配合官方 Gemini 桌面客户端）'
     $sc.Save()
     Write-Output "Created desktop shortcut: $lnkPath"
+}
+if ($Autostart) {
+    $asMode = if ($Desktop) { 'app' } else { 'tunnel' }
+    $asArgs = @('autostart', 'install', '--mode', $asMode)
+    if ($Origin) { $asArgs += @('--origin', $Origin) }
+    if ($TunnelToken) { $asArgs += @('--tunnel-token', $TunnelToken) }
+    Run $bridge $asArgs
+    Write-Output "Enabled Windows login autostart ($asMode mode)."
 }
 Write-Output "Installed $bridge. Open a new terminal to use gemini-bridge."
 if ($Desktop) {

@@ -6,6 +6,7 @@ import shlex
 from .i18n import load_ui_lang_pref, resolve_lang, t
 
 PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}", re.ASCII)
+SUBCOMMAND_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}", re.ASCII)
 SHELL_SYNTAX = frozenset("|&;<>`$(){}[]*?~#\\\n\r")
 HIGH_RISK = {
     "bash", "sh", "dash", "zsh", "fish", "env", "eval", "exec", "source",
@@ -20,6 +21,67 @@ schtasks icacls cacls takeown iex invoke-expression invoke-command remove-item c
 remove-itemproperty start-process saps start rundll32 regsvr32 wscript cscript mshta
 stop-computer restart-computer stop-process kill sp sc sc.exe bcdedit
 """.split())
+
+# Tools where the first subcommand (and for `run`, the script name) scopes risk.
+SUBCOMMAND_TOOLS = frozenset({
+    "npm", "pnpm", "yarn", "git", "cargo", "go", "pip", "pip3",
+    "uv", "poetry", "dotnet", "docker", "kubectl", "gh", "winget", "choco", "conda",
+})
+
+SCRIPT_RUNNER_SUBCOMMANDS = frozenset({
+    ("npm", "run"),
+    ("pnpm", "run"),
+    ("yarn", "run"),
+})
+
+HIGH_RISK_SUBCOMMANDS = frozenset({
+    ("git", "push"),
+    ("npm", "exec"),
+    ("npm", "publish"),
+    ("pnpm", "dlx"),
+    ("pnpm", "publish"),
+    ("yarn", "dlx"),
+    ("yarn", "publish"),
+    ("docker", "run"),
+    ("docker", "exec"),
+    ("docker", "rm"),
+    ("docker", "rmi"),
+    ("kubectl", "delete"),
+    ("kubectl", "exec"),
+    ("kubectl", "apply"),
+    ("winget", "uninstall"),
+    ("choco", "uninstall"),
+})
+
+
+def _extract_scoped_prefix(words, *, windows=False):
+    if not words or not PREFIX.fullmatch(words[0]):
+        return None
+    head = words[0]
+    name = head.lower().removesuffix(".exe") if windows else head.casefold()
+    blocked = (WINDOWS_HIGH_RISK | HIGH_RISK) if windows else HIGH_RISK
+    if name in blocked or (not windows and name.startswith("mkfs.")):
+        return None
+    if name == "git" and any(w.casefold() == "push" for w in words[1:]):
+        return None
+    if name not in SUBCOMMAND_TOOLS:
+        return head
+    # Find the first positional subcommand token (skipping leading flags like `git -C repo status`?
+    # For safety, if flags precede the subcommand on a subcommand tool, fall back to None when
+    # a high-risk subcommand appears, or require immediate subcommand token to avoid flag smuggling.)
+    if len(words) < 2:
+        return head
+    sub = words[1]
+    if not SUBCOMMAND_TOKEN.fullmatch(sub):
+        return head
+    sub_lower = sub.casefold()
+    if (name, sub_lower) in HIGH_RISK_SUBCOMMANDS:
+        return None
+    if (name, sub_lower) in SCRIPT_RUNNER_SUBCOMMANDS:
+        if len(words) >= 3 and SUBCOMMAND_TOKEN.fullmatch(words[2]):
+            return f"{head} {sub} {words[2]}"
+        return f"{head} {sub}"
+    return f"{head} {sub}"
 
 
 def windows_prefix(command):
@@ -36,10 +98,7 @@ def windows_prefix(command):
         return None
     if not words or not PREFIX.fullmatch(words[0]) or not command.lstrip().startswith(words[0]):
         return None
-    name = words[0].lower().removesuffix(".exe")
-    if name in WINDOWS_HIGH_RISK | HIGH_RISK or (name == "git" and "push" in words[1:]):
-        return None
-    return words[0]
+    return _extract_scoped_prefix(words, windows=True)
 
 
 def command_prefix(command):
@@ -51,13 +110,21 @@ def command_prefix(command):
         words = shlex.split(command, comments=False)
     except ValueError:
         return None
-    if not words or not PREFIX.fullmatch(words[0]):
-        return None
-    prefix = words[0]
-    executable = prefix.casefold()
-    if executable in HIGH_RISK or executable.startswith("mkfs.") or (executable == "git" and "push" in words[1:]):
-        return None
-    return prefix
+    return _extract_scoped_prefix(words, windows=False)
+
+
+def prefix_matches(prefix, allow_prefixes):
+    """Match an extracted command prefix against saved allowlist entries.
+
+    Supports exact subcommand matches (e.g. 'npm test', 'npm run dev') as well as
+    backward-compatible legacy single-token prefixes (e.g. 'npm').
+    """
+    if not prefix or not allow_prefixes:
+        return False
+    if prefix in allow_prefixes:
+        return True
+    head = prefix.split(" ", 1)[0]
+    return head in allow_prefixes
 
 
 def valid_prefixes(value):
@@ -72,7 +139,7 @@ def valid_prefixes(value):
 def command_allow_options(prefix, prefixes, *, lang=None, directory=None):
     effective = resolve_lang(lang if lang is not None else load_ui_lang_pref(directory))
     options = []
-    if prefix is not None and prefix not in prefixes and len(prefixes) < 64:
+    if prefix is not None and not prefix_matches(prefix, prefixes) and len(prefixes) < 64:
         options.append({
             "decision": "allow_similar",
             "label": t("command.allow_similar", lang=effective, prefix=prefix),

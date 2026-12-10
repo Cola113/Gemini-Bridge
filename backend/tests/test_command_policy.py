@@ -3,14 +3,23 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from gemini_bridge.command_policy import command_prefix
+from gemini_bridge.command_policy import command_prefix, prefix_matches, valid_prefixes
 from gemini_bridge.control_store import KEYS, Problem, Store
 from gemini_bridge.i18n import save_ui_lang_pref
 
 
 class CommandPolicyTests(unittest.TestCase):
     def test_similar_requires_one_simple_non_high_risk_command(self):
-        self.assertEqual(command_prefix("npm run dev"), "npm")
+        self.assertEqual(command_prefix("npm run dev"), "npm run dev")
+        self.assertEqual(command_prefix("npm test"), "npm test")
+        self.assertEqual(command_prefix("git status -s"), "git status")
+        self.assertEqual(command_prefix("pytest -q"), "pytest")
+        self.assertIsNone(command_prefix("npm exec foo"))
+        self.assertIsNone(command_prefix("docker run alpine"))
+        self.assertTrue(prefix_matches("npm run dev", ["npm run dev"]))
+        self.assertTrue(prefix_matches("npm run dev", ["npm"]))
+        self.assertFalse(prefix_matches("npm run build", ["npm run dev"]))
+        self.assertTrue(valid_prefixes(["npm", "npm test", "npm run dev", "git status"]))
         for value in ("npm run test && printf extra", "npm run test\nprintf extra",
                       "npm test | grep result", "npm test > output", "npm run $(printf test)",
                       "npm `printf test`", "env npm test", "git -C demo push", "SUDO npm test"):
@@ -71,7 +80,7 @@ class CommandPolicyTests(unittest.TestCase):
                 ) for cmd in ("npm run test", "npm run test && printf extra")]
             items = {item["id"]: item for item in store.approvals()["items"]}
             self.assertEqual([o["decision"] for o in items[ids[0]]["allowOptions"]], ["allow_similar", "allow_all"])
-            self.assertEqual(items[ids[0]]["allowOptions"][0]["label"], "允许同类 (npm)")
+            self.assertEqual(items[ids[0]]["allowOptions"][0]["label"], "允许同类 (npm run test)")
             self.assertEqual([o["decision"] for o in items[ids[1]]["allowOptions"]], ["allow_all"])
             with self.assertRaisesRegex(Problem, "不能加入同类"):
                 store.decide(ids[1], "allow_similar", instance="test")
@@ -81,7 +90,7 @@ class CommandPolicyTests(unittest.TestCase):
                 rows = dict(db.execute("SELECT id,status FROM approvals"))
                 snapshot = json.loads(db.execute("SELECT snapshot FROM approvals WHERE id=?", (ids[0],)).fetchone()[0])
             self.assertEqual(version, 2)
-            self.assertEqual(updated, dict(policy, command="ask", commandAllowPrefixes=["npm"]))
+            self.assertEqual(updated, dict(policy, command="ask", commandAllowPrefixes=["npm run test"]))
             self.assertEqual(rows, {ids[0]: "approved", ids[1]: "stale"})
             self.assertEqual(snapshot["decision"], "allow_similar")
 

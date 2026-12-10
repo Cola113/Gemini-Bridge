@@ -28,7 +28,9 @@ class WindowsPolicies(unittest.TestCase):
                 validate_windows_path(path)
 
     def test_powershell_prefix(self):
-        self.assertEqual(windows_prefix(r'npm run test "D:\测试 项目"'), "npm")
+        self.assertEqual(windows_prefix(r'npm run test "D:\测试 项目"'), "npm run test")
+        self.assertEqual(windows_prefix("npm test"), "npm test")
+        self.assertIsNone(windows_prefix("npm exec pkg"))
         for command in ("pwsh -Command echo", "Remove-Item log", "rd x", "DISKPART.EXE",
                         "cmd /c dir", "iex test", "npm run a; npm run b", "npm `n task",
                         "npm $(test)", "npm --% arg", "npm 'unterminated", "npm > out"):

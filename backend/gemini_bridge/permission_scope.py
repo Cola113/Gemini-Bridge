@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
+from .command_policy import prefix_matches
 from .i18n import t
 from .project_edit import Edit, PatchFile, batch_paths, batch_write_data, make_edit, plan_patches, read_text, unified
 from .project_registry import git
@@ -87,7 +88,7 @@ class Scope:
         if "command" in self.permissions:
             command_mode = policy.get("command", "ask")
             if (command_mode == "ask" and self.command_prefix is not None
-                and self.command_prefix in policy.get("commandAllowPrefixes", [])):
+                and prefix_matches(self.command_prefix, policy.get("commandAllowPrefixes", []))):
                 command_mode = "allow"
             modes[self.permissions.index("command")] = command_mode
         return "deny" if "deny" in modes else "ask" if "ask" in modes else "allow"
