@@ -1,7 +1,10 @@
 // 跨浏览器 Native Messaging v1 + 独立桌面伴侣同进程桥接客户端
 // 兼容 Firefox browser.*、Chrome / Edge / Brave chrome.* 以及 pywebview 桌面伴侣
+// 浏览器端优先复用 connectNative 长连接，避免轮询期间在 Windows 反复冷启动 Python 进程。
 
 export const HOST = "com.geminibridge.host";
+const PORT_IDLE_TIMEOUT_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 15_000;
 
 export function isDesktopApp() {
   try {
@@ -71,10 +74,166 @@ function classifyNativeError(rawMessage) {
   };
 }
 
+function getNativeRuntime() {
+  if (globalThis.browser?.runtime) return globalThis.browser.runtime;
+  if (globalThis.chrome?.runtime) return globalThis.chrome.runtime;
+  return null;
+}
+
+// 长连接 Native Messaging 端口管理器（FIFO 串行帧收发 + 空闲自动回收 + 断线重连）
+const nativePortState = {
+  host: null,
+  port: null,
+  inFlight: null,
+  queue: [],
+  idleTimer: null,
+};
+
+function clearIdleTimer() {
+  if (nativePortState.idleTimer !== null) {
+    clearTimeout(nativePortState.idleTimer);
+    nativePortState.idleTimer = null;
+  }
+}
+
+function scheduleIdleClose() {
+  clearIdleTimer();
+  if (!nativePortState.port || nativePortState.inFlight || nativePortState.queue.length > 0) return;
+  nativePortState.idleTimer = setTimeout(() => {
+    nativePortState.idleTimer = null;
+    if (!nativePortState.inFlight && nativePortState.queue.length === 0) {
+      closeNativePort();
+    }
+  }, PORT_IDLE_TIMEOUT_MS);
+}
+
+export function closeNativePort() {
+  clearIdleTimer();
+  const port = nativePortState.port;
+  nativePortState.port = null;
+  nativePortState.host = null;
+  if (port) {
+    try {
+      port.disconnect();
+    } catch {}
+  }
+}
+
+function failInFlight(err) {
+  const active = nativePortState.inFlight;
+  nativePortState.inFlight = null;
+  if (active) {
+    clearTimeout(active.timer);
+    active.reject(err);
+  }
+}
+
+function ensureNativePort(host) {
+  if (nativePortState.port && nativePortState.host === host) {
+    return nativePortState.port;
+  }
+  closeNativePort();
+  const runtime = getNativeRuntime();
+  if (!runtime?.connectNative) return null;
+  const port = runtime.connectNative(host);
+  nativePortState.port = port;
+  nativePortState.host = host;
+
+  port.onMessage.addListener((reply) => {
+    if (nativePortState.port !== port) return;
+    const active = nativePortState.inFlight;
+    nativePortState.inFlight = null;
+    if (active) {
+      clearTimeout(active.timer);
+      active.resolve(reply);
+    }
+    pumpNativeQueue();
+  });
+
+  port.onDisconnect.addListener(() => {
+    if (nativePortState.port !== port) return;
+    clearIdleTimer();
+    const lastErr =
+      port.error?.message ??
+      globalThis.chrome?.runtime?.lastError?.message ??
+      globalThis.browser?.runtime?.lastError?.message ??
+      "native host has exited";
+    nativePortState.port = null;
+    nativePortState.host = null;
+    const info = classifyNativeError(lastErr);
+    const err = Object.assign(new Error(info.message), { code: info.code });
+    failInFlight(err);
+    // 清空等待队列，避免旧请求悬挂
+    while (nativePortState.queue.length > 0) {
+      const next = nativePortState.queue.shift();
+      next.reject(err);
+    }
+  });
+
+  return port;
+}
+
+function pumpNativeQueue() {
+  if (nativePortState.inFlight) return;
+  const next = nativePortState.queue.shift();
+  if (!next) {
+    scheduleIdleClose();
+    return;
+  }
+  clearIdleTimer();
+  let port;
+  try {
+    port = ensureNativePort(next.host);
+  } catch (err) {
+    const info = classifyNativeError(err?.message ?? err);
+    next.reject(Object.assign(new Error(info.message), { code: info.code }));
+    pumpNativeQueue();
+    return;
+  }
+  if (!port) {
+    next.reject(
+      Object.assign(new Error("当前浏览器环境未提供本机通信接口（nativeMessaging）。"), {
+        code: "unavailable",
+      })
+    );
+    pumpNativeQueue();
+    return;
+  }
+  const timer = setTimeout(() => {
+    if (nativePortState.inFlight !== entry) return;
+    closeNativePort();
+    failInFlight(
+      Object.assign(new Error("本机通信响应超时，请稍后重试。"), { code: "native_timeout" })
+    );
+    pumpNativeQueue();
+  }, REQUEST_TIMEOUT_MS);
+  const entry = { resolve: next.resolve, reject: next.reject, timer };
+  nativePortState.inFlight = entry;
+  try {
+    port.postMessage(next.payload);
+  } catch (err) {
+    closeNativePort();
+    const info = classifyNativeError(err?.message ?? err);
+    failInFlight(Object.assign(new Error(info.message), { code: info.code }));
+    pumpNativeQueue();
+  }
+}
+
+function sendViaPersistentPort(host, payload) {
+  return new Promise((resolve, reject) => {
+    nativePortState.queue.push({ host, payload, resolve, reject });
+    pumpNativeQueue();
+  });
+}
+
 async function sendNativeRaw(host, payload) {
   if (isDesktopApp()) {
     const api = await waitForDesktopApi();
     return api.dispatch(payload);
+  }
+  const runtime = getNativeRuntime();
+  if (runtime?.connectNative) {
+    return sendViaPersistentPort(host, payload);
   }
   if (globalThis.browser?.runtime?.sendNativeMessage) {
     return globalThis.browser.runtime.sendNativeMessage(host, payload).catch((err) => {
