@@ -270,9 +270,37 @@ def named_tunnel(token, origin, port):
         stop_tunnel_process(proc)
 
 
-def _resolve_tunnel_context(mode, args, port):
-    origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_BRIDGE_ORIGIN")
-    token_arg = getattr(args, "tunnel_token", None) or os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN")
+def _parse_approval_wait_arg(raw):
+    if raw is None:
+        return None
+    token = str(raw).strip()
+    if token.casefold() == "auto":
+        return "auto"
+    try:
+        return float(token)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("approval-wait must be 'auto' or a number in 0-45") from exc
+
+
+def _effective_approval_wait(explicit):
+    if explicit is not None:
+        return explicit
+    if os.environ.get("GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS", "").strip():
+        return None
+    return "auto"
+
+
+def _resolve_tunnel_context(mode, args, port, directory=None):
+    saved = read_json(directory / "desktop_prefs.json", {}) if directory is not None else {}
+    if not isinstance(saved, dict):
+        saved = {}
+    origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_BRIDGE_ORIGIN") or saved.get("origin") or None
+    token_arg = (
+        getattr(args, "tunnel_token", None)
+        or os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN")
+        or saved.get("tunnelToken")
+        or None
+    )
     if mode == "tunnel":
         if token_arg:
             return named_tunnel(token_arg, origin_arg, port)
@@ -327,7 +355,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
         tunnel = (
             contextlib.nullcontext(external_tunnel)
             if external_tunnel is not None
-            else _resolve_tunnel_context(run_mode, args, port)
+            else _resolve_tunnel_context(run_mode, args, port, directory=directory)
         )
         with tunnel as (origin, cloudflared):
             nonce = secrets.token_urlsafe(24)
@@ -337,7 +365,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
                 directory, port, origin, power=args.enable_power,
                 plugins=[] if args.no_plugins else args.plugin, nonce=nonce,
                 auth_mode=auth_mode, secret_token=secret_token,
-                approval_wait=getattr(args, "approval_wait", None),
+                approval_wait=_effective_approval_wait(getattr(args, "approval_wait", None)),
             )
             runtime = directory / "runtime.json"
             write_json(runtime, {
@@ -390,6 +418,7 @@ def run_app(directory, args):
         "noPlugins": bool(args.no_plugins),
         "plugins": list(args.plugin or []),
         "enablePower": bool(args.enable_power),
+        "approvalWait": _effective_approval_wait(getattr(args, "approval_wait", None)),
     }
     controller = ServiceController(directory, initial_config)
     if not args.no_autostart:
@@ -447,6 +476,19 @@ def main(argv=None):
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
     desktop.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
     desktop.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
+    autostart = commands.add_parser("autostart", help="Manage Windows login autostart and persistent Named Tunnel settings")
+    autostart_sub = autostart.add_subparsers(dest="autostart_action", required=True)
+    as_install = autostart_sub.add_parser("install", help="Enable silent startup on Windows login")
+    as_install.add_argument("--mode", choices=("app", "tunnel", "serve"), default="app",
+                            help="Autostart desktop companion in tray (app) or headless tunnel/serve")
+    as_install.add_argument("--auth", choices=("oauth", "secret-url"), default=None)
+    as_install.add_argument("--port", type=int, default=None)
+    as_install.add_argument("--origin", default=None, help="Fixed HTTPS origin for Cloudflare Named Tunnel or reverse proxy")
+    as_install.add_argument("--tunnel-token", default=None, help="Cloudflare Named Tunnel token (stored in state dir, never in registry)")
+    as_install.add_argument("--approval-wait", type=_parse_approval_wait_arg, default="auto",
+                            help="Approval wait policy ('auto' for tiered 25s normal / 0s high-risk, or 0-45 seconds)")
+    autostart_sub.add_parser("uninstall", help="Disable Windows login autostart")
+    autostart_sub.add_parser("status", help="Show Windows login autostart status")
     for name in ("serve", "tunnel", "app"):
         help_text = {
             "serve": "Serve MCP locally",
@@ -468,9 +510,9 @@ def main(argv=None):
         )
         serve.add_argument(
             "--approval-wait",
-            type=float,
+            type=_parse_approval_wait_arg,
             default=None,
-            help="Seconds to wait for quick local approval before returning pending (0-45; env GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS)",
+            help="Quick local approval wait: 'auto' (default: 25s normal / 0s high-risk) or 0-45 seconds (env GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS)",
         )
         if name in ("tunnel", "app"):
             serve.add_argument("--tunnel-token", help="Cloudflare Named Tunnel token for a fixed HTTPS domain")
@@ -508,6 +550,24 @@ def main(argv=None):
             from .install_host import install as register
 
             register(directory, args.chrome_id)
+        elif args.command == "autostart":
+            from .windows_autostart import autostart_status, install_autostart, uninstall_autostart
+
+            if args.autostart_action == "install":
+                info = install_autostart(
+                    directory,
+                    mode=args.mode,
+                    auth=args.auth,
+                    port=args.port,
+                    origin=args.origin,
+                    tunnel_token=args.tunnel_token,
+                    approval_wait=args.approval_wait,
+                )
+            elif args.autostart_action == "uninstall":
+                info = uninstall_autostart()
+            else:
+                info = autostart_status()
+            print(json.dumps(info, indent=2, ensure_ascii=False))
         elif args.command == "desktop":
             from .desktop_ui import run_desktop_companion
 
