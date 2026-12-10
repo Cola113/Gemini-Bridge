@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from gemini_bridge.cli import main as cli_main
 from gemini_bridge.control_store import Store
 from gemini_bridge.i18n import save_ui_lang_pref
-from gemini_bridge.permission_engine import Permissions, resolve_approval_wait_seconds
+from gemini_bridge.permission_engine import Permissions, classify_scope_risk, resolve_approval_wait_seconds
 from gemini_bridge.service import build_app
 
 
@@ -158,3 +158,18 @@ class ApprovalWaitTests(unittest.IsolatedAsyncioTestCase):
                         pass
         finally:
             Permissions.__init__ = orig_init
+
+    def test_tiered_auto_approval_wait(self):
+        self.assertEqual(resolve_approval_wait_seconds("auto", risk="normal"), 25.0)
+        self.assertEqual(resolve_approval_wait_seconds("auto", risk="high"), 0.0)
+        self.assertEqual(classify_scope_risk("write_file", SimpleNamespace(permissions=("write",))), "normal")
+        self.assertEqual(classify_scope_risk("delete_path", SimpleNamespace(permissions=("delete",))), "high")
+        self.assertEqual(classify_scope_risk("git_exec", SimpleNamespace(permissions=("push",))), "high")
+        self.assertEqual(
+            classify_scope_risk("run_command", SimpleNamespace(permissions=("command",), command_prefix=None)),
+            "high",
+        )
+        self.assertEqual(
+            classify_scope_risk("run_command", SimpleNamespace(permissions=("command",), command_prefix="npm test")),
+            "normal",
+        )

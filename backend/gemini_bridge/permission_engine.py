@@ -25,13 +25,44 @@ executing_job = contextvars.ContextVar("bridge_executing_job", default=None)
 secret_url_subject = contextvars.ContextVar("bridge_secret_url_subject", default=None)
 _ACTIVE_APPROVAL_STATES = ("pending", "approved", "running")
 _MAX_APPROVAL_WAIT_SECONDS = 45.0
+_DEFAULT_NORMAL_APPROVAL_WAIT_SECONDS = 25.0
+_HIGH_RISK_PERMISSIONS = frozenset({"delete", "push", "power"})
 
 
-def resolve_approval_wait_seconds(explicit: float | None = None) -> float:
-    """Return bounded seconds to wait for local owner approval before returning pending."""
+def classify_scope_risk(name: str, scope) -> str:
+    """Classify a tool call as 'high' or 'normal' risk for tiered approval waiting."""
+    perms = getattr(scope, "permissions", ()) or ()
+    if any(p in _HIGH_RISK_PERMISSIONS for p in perms):
+        return "high"
+    if name == "run_command" and getattr(scope, "command_prefix", None) is None:
+        return "high"
+    return "normal"
+
+
+def resolve_approval_wait_seconds(
+    explicit: float | str | None = None,
+    *,
+    risk: str | None = None,
+) -> float:
+    """Return bounded seconds to wait for local owner approval before returning pending.
+
+    Supports numeric seconds (0-45) or 'auto' (tiered: 25s for normal operations,
+    0s for high-risk operations so destructive actions never block).
+    """
     if explicit is not None:
+        if isinstance(explicit, str):
+            token = explicit.strip().casefold()
+            if token == "auto":
+                return 0.0 if risk == "high" else _DEFAULT_NORMAL_APPROVAL_WAIT_SECONDS
+            try:
+                value = float(token)
+            except ValueError:
+                return 0.0
+            return max(0.0, min(value, _MAX_APPROVAL_WAIT_SECONDS))
         return max(0.0, min(float(explicit), _MAX_APPROVAL_WAIT_SECONDS))
     raw = os.environ.get("GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS", "0").strip()
+    if raw.casefold() == "auto":
+        return 0.0 if risk == "high" else _DEFAULT_NORMAL_APPROVAL_WAIT_SECONDS
     try:
         value = float(raw)
     except ValueError:
@@ -264,7 +295,7 @@ class Permissions:
             mode="json", by_alias=True
         )
         if name == "approval_status":
-            wait_seconds = resolve_approval_wait_seconds(self.approval_wait)
+            wait_seconds = resolve_approval_wait_seconds(self.approval_wait, risk="normal")
             await self._wait_for_approval(cid, a["id"], wait_seconds)
             result = self.status(cid, a["id"])
             return self.attach_notes(result, self.store.claim_pending_notes(cid, name, session["token"] if session else None))
@@ -340,7 +371,8 @@ class Permissions:
                     lang=lang,
                 )
                 notes = self.store.claim_notes(db, cid, name, time.time(), session["token"] if session else None)
-            wait_seconds = resolve_approval_wait_seconds(self.approval_wait)
+            risk = classify_scope_risk(name, scope)
+            wait_seconds = resolve_approval_wait_seconds(self.approval_wait, risk=risk)
             final_row = await self._wait_for_approval(cid, aid, wait_seconds)
             if final_row and final_row["status"] not in _ACTIVE_APPROVAL_STATES:
                 lang = self.store.language()
